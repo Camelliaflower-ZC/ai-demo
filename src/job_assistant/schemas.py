@@ -142,6 +142,9 @@ class JobRecord(TypedDict, total=False):
 
 
 class WorkflowState(TypedDict, total=False):
+    # Input-only fields accepted by LangGraph Studio; build_profile clears resume_text after extraction.
+    resume_text: str
+    answers: dict
     profile: dict
     constraints: dict
     preferences: dict

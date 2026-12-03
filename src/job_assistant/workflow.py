@@ -217,11 +217,15 @@ def confirm_uncertain_job_for_matching(model: Any, result: dict, target_job: dic
     return updated
 #清洗职位名和关键词
 
-def build_workflow(model: Any, search_config: dict[str, Any], *, resume_text: str = "", answers: dict | None = None):
+def build_workflow(model: Any, search_config: dict[str, Any], *, resume_text: str = "", answers: dict | None = None, use_in_memory_checkpointer: bool = True):
     def build_profile(state: WorkflowState) -> dict:
+        # Streamlit supplies these through the builder for its session; Studio supplies them
+        # as graph input so its run inspector can show the node boundary.
+        input_resume = str(state.get("resume_text") or resume_text or "")
+        input_answers = state.get("answers", answers or {})
         profile = _invoke_structured(model, CandidateProfile,
             "你是简历信息提取助手。只提取输入中明确存在的信息，不要推断或补造。技能与经历尽量保留简历证据，缺失信息放入 unknowns。",
-            json.dumps({"resume": resume_text, "answers": answers or {}}, ensure_ascii=False), "build_profile")
+            json.dumps({"resume": input_resume, "answers": input_answers}, ensure_ascii=False), "build_profile")
         role = str(state.get("constraints", {}).get("role", "")).strip()
         role_context = {
             "target_role": role,
@@ -579,4 +583,4 @@ def build_workflow(model: Any, search_config: dict[str, Any], *, resume_text: st
     graph.add_edge("match_jobs", "rank_and_aggregate")
     graph.add_edge("rank_and_aggregate", "career_plan")
     graph.add_edge("career_plan", END)
-    return graph.compile(checkpointer=InMemorySaver())
+    return graph.compile(checkpointer=InMemorySaver() if use_in_memory_checkpointer else None)

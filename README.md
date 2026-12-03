@@ -95,3 +95,55 @@ API form values are drafts until you click `Save Model Service Settings` or `Sav
 对于 Tavily 搜索结果中公司名缺失的岗位，程序会用同一 Tavily 凭证批量调用 Extract API 尝试读取原始岗位页面；随后岗位分析模型从页面内容中提取公司名并核对原文引用。只有引用确实出现在页面内容中时才更新公司字段；页面无法读取或找不到依据就显示“公司未知”。公司名缺失只作为展示信息，不会单独导致硬筛失败；薪资、城市等硬性条件缺失仍按原逻辑标注并处理。Tavily Extract 读取网页可能消耗服务额度，调用次数及失败状态会记录在节点调用日志中。
 
 最低月薪在页面以 k 为单位填写（例如 10 表示 10,000 元/月）；程序内部换算为元后执行硬性筛选。Tavily 岗位原文中明确写出的 `10k-20k`、`10k-20k/月` 等范围会提取并换算；“面议”显示为“面议”，但仍按薪资金额未知处理，不视作满足最低月薪。
+
+
+## 在 LangGraph Studio 中调试
+
+Studio 是独立的开发调试页面，不是 Streamlit demo 的一个页面。仓库提供 `langgraph.json` 和 `studio_graph.py` 作为 Studio 图入口；实际运行时，Studio 可以展示节点顺序、节点输入/输出、条件分支、搜索重试和 `confirm_profile` 中断。
+
+首次使用时，在 PowerShell 项目目录执行：
+
+```powershell
+Copy-Item .env.example .env
+uv venv --python 3.12 .venv-studio
+uv pip install --python .\.venv-studio\Scripts\python.exe "langgraph>=0.2,<2.0" "langchain>=0.3,<2.0" "langchain-community>=0.3,<2.0" "langchain-openai>=0.2,<2.0" "pydantic>=2.7,<3.0" "pypdf>=5.0" "docx2txt>=0.8" "requests>=2.32" "langgraph-cli[inmem]>=0.2,<1.0"
+```
+
+也可以双击 `start_langgraph_studio.cmd`；首次运行会创建 `.env`、打开记事本让你填写配置，并在需要时安装独立的 Studio 依赖。
+
+然后编辑本地 `.env`，填写模型 API 与岗位搜索 API。Studio 使用独立 `.env` 配置，不会读取 Streamlit API 设置页本次会话里的值；不要把 `.env` 提交到 Git。
+
+启动并打开 Studio：
+
+```powershell
+New-Item -ItemType Directory -Force "$env:LOCALAPPDATA\Temp" | Out-Null
+$env:TEMP = "$env:LOCALAPPDATA\Temp"
+$env:TMP = $env:TEMP
+$env:PYTHONUTF8 = "1"
+.\.venv-studio\Scripts\langgraph.exe dev
+```
+
+Studio 使用独立的 `.venv-studio`，不会更新或影响 demo 原有的 `.venv`。启动脚本会在需要时创建并使用 Windows 用户本地临时目录，并启用 UTF-8 控制台输出。若该命令找不到，可激活 `.venv-studio` 后运行 `langgraph dev`。终端会显示 Studio 链接。进入 Studio 后选择 `job_assistant` 图，在输入框提供 `resume_text`、`constraints`、`preferences` 和可选的 `answers`，点击运行；流程会在 `confirm_profile` 暂停，检查画像后通过 Studio 的中断恢复功能继续。
+
+调试示例（请替换成测试简历内容）：
+
+```json
+{
+  "resume_text": "这里放经过脱敏的测试简历文本",
+  "answers": {"additional_context": "偏好的行业"},
+  "constraints": {
+    "role": "AI运营",
+    "cities": ["广州"],
+    "minimum_salary": 10000,
+    "work_type": "",
+    "education": "",
+    "candidate_experience_years": null
+  },
+  "preferences": {"industries": [], "skills": [], "other": ""},
+  "search_round": 0,
+  "raw_jobs": [],
+  "stage": "ready"
+}
+```
+
+Studio 的运行记录会包含图输入。简历属于个人信息，建议先用脱敏测试内容；API Key 只放在本机 `.env`，不放进 Studio 的输入 JSON。

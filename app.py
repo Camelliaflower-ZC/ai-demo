@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from job_assistant.services import ServiceError, build_chat_model, call_events_since, extract_resume_text, log_call, test_search_connection
 from job_assistant.workflow import build_workflow, confirm_uncertain_job_for_matching
+from job_assistant.workflow_trace import render_workflow_log, run_graph_with_trace
 
 st.set_page_config(page_title="求职助手", page_icon="✦", layout="wide", initial_sidebar_state="expanded")
 
@@ -151,8 +152,20 @@ def card_section(title: str, step: str | None = None):
     st.markdown(f"**{title}**" + (f"　<span class='muted'>{step}</span>" if step else ""), unsafe_allow_html=True)
 
 
+def show_workflow_trace(trace):
+    st.session_state.workflow_trace = trace
+
+
+def open_workflow_log(from_page: str):
+    st.session_state.workflow_log_return_page = from_page
+    st.session_state["_next_page"] = "LangGraph \u65e5\u5fd7"
+    st.rerun()
+
+
 def profile_page():
     page_heading("创建你的求职画像", "上传简历并设置目标，AI 会基于真实岗位信息为你分析匹配度。")
+    if st.session_state.get("workflow_trace") and st.button("查看本次运行日志", icon=":material/account_tree:", key="open_log_from_profile"):
+        open_workflow_log("求职画像")
     left, right = st.columns([1.65, .85], gap="medium")
     with left:
         with st.container(border=True):
@@ -201,8 +214,16 @@ def profile_page():
                         st.session_state.thread_id = str(uuid.uuid4())
                         config = {"configurable": {"thread_id": st.session_state.thread_id}}
                         with st.spinner("正在提取简历画像…"):
-                            state = graph.invoke({"constraints": constraints, "preferences": preferences,
-                                                  "search_round": 0, "raw_jobs": [], "stage": "ready"}, config=config)
+                            state, trace = run_graph_with_trace(
+                                graph,
+                                {"constraints": constraints, "preferences": preferences,
+                                 "search_round": 0, "raw_jobs": [], "stage": "ready"},
+                                config,
+                                reset=True,
+                                secrets=[get_model_config().get("api_key", ""), get_search_config().get("api_key", "")],
+                                on_update=show_workflow_trace,
+                            )
+                        st.session_state.workflow_trace = trace
                         call_end, calls = call_events_since(call_start)
                         st.session_state.call_log = calls
                         st.session_state.pending_profile = {"profile": state.get("profile", {}), "constraints": constraints,
@@ -255,8 +276,16 @@ def profile_page():
                 }
                 graph = st.session_state.workflow
                 with st.spinner("正在搜索并读取真实岗位"):
-                    result = graph.invoke(Command(resume={"profile": profile, "constraints": constraints, "preferences": preferences,
-                                                          "role_search_plan": role_search_plan}), config=pending["config"])
+                    result, trace = run_graph_with_trace(
+                        graph,
+                        Command(resume={"profile": profile, "constraints": constraints, "preferences": preferences,
+                                        "role_search_plan": role_search_plan}),
+                        pending["config"],
+                        trace=st.session_state.get("workflow_trace"),
+                        secrets=[get_model_config().get("api_key", ""), get_search_config().get("api_key", "")],
+                        on_update=show_workflow_trace,
+                    )
+                st.session_state.workflow_trace = trace
                 _, calls = call_events_since(call_start)
                 st.session_state.call_log = [*st.session_state.get("call_log", []), *calls]
                 st.session_state.result = result
@@ -370,6 +399,8 @@ def confirm_job_for_matching(result: dict, job: dict):
 
 
 def matches_page():
+    if st.session_state.get("workflow_trace") and st.button("查看本次运行日志", icon=":material/account_tree:", key="open_log_from_matches"):
+        open_workflow_log("岗位匹配")
     page_heading("岗位匹配", "真实岗位按综合匹配度排序；匹配度仅供辅助比较，不代表录用概率。")
     result = st.session_state.get("result")
     if not result:
@@ -585,12 +616,21 @@ def main():
     with st.sidebar:
         st.markdown('<div class="brand"><span class="brand-mark">✦</span>求职助手</div>', unsafe_allow_html=True)
         st.markdown('<div class="nav-caption">工作空间</div>', unsafe_allow_html=True)
-        page = st.radio("主导航", ["求职画像", "岗位匹配", "职业规划", "API 设置"], key="page", label_visibility="collapsed")
+        if st.session_state.get("page") == "LangGraph \u65e5\u5fd7":
+            page = "LangGraph \u65e5\u5fd7"
+            if st.button("\u8fd4\u56de\u4e0a\u4e00\u4e2a\u9875\u9762", icon=":material/arrow_back:", width="stretch"):
+                st.session_state["_next_page"] = st.session_state.get("workflow_log_return_page", "\u5c97\u4f4d\u5339\u914d")
+                st.rerun()
+        else:
+            page = st.radio("主导航", ["求职画像", "岗位匹配", "职业规划", "API 设置"], key="page", label_visibility="collapsed")
         st.divider()
         st.caption("简历和密钥仅用于当前运行会话。")
     if page == "求职画像": profile_page()
     elif page == "岗位匹配": matches_page()
     elif page == "职业规划": career_page()
+    elif page == "LangGraph \u65e5\u5fd7":
+        page_heading("\u672c\u6b21\u8fd0\u884c\u65e5\u5fd7", "\u67e5\u770b\u771f\u5b9e LangGraph \u8282\u70b9\u6267\u884c\u8def\u5f84\u3001\u6761\u4ef6\u5206\u652f\u548c\u6bcf\u6b21\u8282\u70b9\u8c03\u7528\u7684\u8f93\u5165\u8f93\u51fa\u3002")
+        render_workflow_log(st.session_state.get("workflow_trace"))
     else: api_settings_page()
 
 

@@ -1,5 +1,10 @@
 .env
 .venv/
+.venv-studio/
 __pycache__/
 *.py[cod]
 .streamlit/secrets.toml
+.studio_tmp/
+.uv-cache-studio/
+langgraph-core-*/
+.langgraph_api/
