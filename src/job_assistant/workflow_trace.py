@@ -10,6 +10,8 @@ from typing import Any, Callable
 
 import streamlit as st
 
+from .langgraph_api import LangGraphAPIError, create_thread, inspect_graph
+
 
 NODE_LABELS = {
     "__start__": "开始",
@@ -109,6 +111,202 @@ def new_workflow_trace(graph: Any) -> dict[str, Any]:
         "started_at": datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S"),
         "error": None,
     }
+
+
+def new_api_workflow_trace(client: Any, graph_id: str) -> dict[str, Any]:
+    """Build the display topology from the graph served by the LangGraph API."""
+    topology = inspect_graph(client, graph_id)
+    raw_nodes = topology.get("nodes", [])
+    raw_edges = topology.get("edges", [])
+    nodes = [
+        str(node.get("id") or node.get("name") or node.get("data", {}).get("name") or "")
+        if isinstance(node, dict) else str(node)
+        for node in raw_nodes
+    ]
+    edges = []
+    for edge in raw_edges:
+        if not isinstance(edge, dict):
+            continue
+        edge_data = edge.get("data")
+        edges.append({
+            "source": str(edge.get("source", "")),
+            "target": str(edge.get("target", "")),
+            "conditional": bool(edge.get("conditional") or edge.get("is_conditional")),
+            "label": str(edge_data) if isinstance(edge_data, str) else "",
+        })
+    return {
+        "nodes": [node for node in nodes if node],
+        "edges": edges,
+        "events": [],
+        "node_status": {},
+        "active_node": None,
+        "status": "running",
+        "run_id": uuid.uuid4().hex,
+        "started_at": datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S"),
+        "error": None,
+        "api_run_id": None,
+    }
+
+
+def _debug_event_data(data: Any) -> dict[str, Any]:
+    """Normalize v1/v2 LangGraph API debug event payload shapes."""
+    if not isinstance(data, dict):
+        return {}
+    current = data
+    if current.get("type") == "debug" and isinstance(current.get("data"), dict):
+        current = current["data"]
+    if current.get("type") in {"task", "task_result", "checkpoint"}:
+        return current
+    nested = current.get("payload")
+    if isinstance(nested, dict) and current.get("type") in {"task", "task_result"}:
+        return current
+    nested_data = current.get("data")
+    if isinstance(nested_data, dict):
+        if nested_data.get("type") in {"task", "task_result", "checkpoint"}:
+            return nested_data
+    return current
+
+
+def run_api_graph_with_trace(
+    client: Any,
+    graph_id: str,
+    thread_id: str,
+    graph_input: Any = None,
+    *,
+    command: dict[str, Any] | None = None,
+    trace: dict[str, Any] | None = None,
+    reset: bool = False,
+    secrets: list[str] | None = None,
+    on_update: Callable[[dict[str, Any]], None] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Create/continue an API-backed thread and record its real debug events."""
+    if reset or trace is None:
+        trace = new_api_workflow_trace(client, graph_id)
+    else:
+        trace["status"] = "running"
+        trace["error"] = None
+    trace["thread_id"] = thread_id
+    secret_values = [secret for secret in (secrets or []) if secret]
+    active_events: dict[str, dict[str, Any]] = {}
+    starts: dict[str, float] = {}
+
+    def update_ui() -> None:
+        if on_update:
+            on_update(trace)
+
+    update_ui()
+    try:
+        if reset:
+            create_thread(client, thread_id, graph_id)
+        stream = client.runs.stream(
+            thread_id=thread_id,
+            assistant_id=graph_id,
+            input=graph_input,
+            command=command,
+            stream_mode=["debug"],
+            on_disconnect="continue",
+            version="v1",
+        )
+        for part in stream:
+            event_name = getattr(part, "event", None)
+            data = getattr(part, "data", {})
+            if event_name == "metadata" and isinstance(data, dict):
+                trace["api_run_id"] = data.get("run_id")
+                update_ui()
+                continue
+            if event_name == "error":
+                trace["error"] = _redact(str(data.get("error", data)), secret_values)
+                trace["status"] = "error"
+                update_ui()
+                continue
+            if event_name != "debug":
+                if event_name == "end" and isinstance(data, dict) and data.get("status") not in {None, "success"}:
+                    trace["error"] = _redact(str(data.get("error") or data.get("status")), secret_values)
+                    trace["status"] = "error"
+                    update_ui()
+                continue
+
+            debug = _debug_event_data(data)
+            event_type = debug.get("type")
+            payload = debug.get("payload") or {}
+            if event_type not in {"task", "task_result"}:
+                continue
+            node = str(payload.get("name") or "")
+            task_id = str(payload.get("id") or f"{node}-{len(trace['events'])}")
+            if event_type == "task":
+                attempt = 1 + sum(event.get("node") == node for event in trace["events"])
+                record = {
+                    "task_id": task_id,
+                    "node": node,
+                    "attempt": attempt,
+                    "status": "running",
+                    "input": _trace_value(_redact(payload.get("input", {}), secret_values)),
+                    "output": None,
+                    "error": None,
+                    "elapsed_ms": None,
+                }
+                trace["events"].append(record)
+                active_events[task_id] = record
+                starts[task_id] = time.perf_counter()
+                trace["active_node"] = node
+                trace["node_status"][node] = "running"
+                update_ui()
+            else:
+                record = active_events.get(task_id)
+                if record is None:
+                    record = {
+                        "task_id": task_id,
+                        "node": node,
+                        "attempt": 1 + sum(event.get("node") == node for event in trace["events"]),
+                        "input": {},
+                        "output": None,
+                    }
+                    trace["events"].append(record)
+                error = payload.get("error")
+                record["output"] = _trace_value(_redact(payload.get("result", {}), secret_values))
+                record["error"] = _redact(str(error), secret_values) if error else None
+                record["elapsed_ms"] = round((time.perf_counter() - starts.get(task_id, time.perf_counter())) * 1000)
+                interrupted = bool(payload.get("interrupts"))
+                record["status"] = "failed" if error else ("等待确认" if interrupted else "完成")
+                trace["active_node"] = None
+                trace["node_status"][node] = "failed" if error else ("waiting" if interrupted else "completed")
+                if interrupted:
+                    trace["status"] = "waiting_confirmation"
+                update_ui()
+
+        snapshot = client.threads.get_state(thread_id)
+        values = snapshot.get("values", {}) if isinstance(snapshot, dict) else {}
+        if isinstance(values, list):
+            values = values[-1] if values else {}
+        if not isinstance(values, dict):
+            values = {}
+        next_nodes = snapshot.get("next", []) if isinstance(snapshot, dict) else []
+        interrupts = snapshot.get("interrupts", []) if isinstance(snapshot, dict) else []
+        if trace.get("status") == "error":
+            pass
+        elif interrupts or "confirm_profile" in next_nodes:
+            trace["status"] = "waiting_confirmation"
+        elif next_nodes:
+            trace["status"] = "running"
+        else:
+            trace["status"] = "complete"
+        trace["active_node"] = None
+        update_ui()
+        if trace.get("status") == "error":
+            raise LangGraphAPIError(trace.get("error") or "LangGraph API 运行失败。")
+        return dict(values), trace
+    except Exception as exc:
+        trace["status"] = "error"
+        trace["active_node"] = None
+        trace["error"] = _redact(str(exc), secret_values)
+        if trace.get("events"):
+            last_event = trace["events"][-1]
+            if last_event.get("status") == "running":
+                last_event["status"] = "failed"
+                last_event["error"] = trace["error"]
+                trace["node_status"][last_event["node"]] = "failed"
+        update_ui()
+        raise
 
 
 def _dot_quote(value: str) -> str:
@@ -249,6 +447,12 @@ def render_workflow_log(trace: dict[str, Any] | None) -> None:
                 st.error(selected_event["error"])
     started_at = trace.get("started_at") or "\u672a\u77e5"
     st.caption(f"\u672c\u6b21\u8bb0\u5f55 {len(events)} \u6b21\u8282\u70b9\u6267\u884c \u00b7 \u5f00\u59cb\u65f6\u95f4\uff1a{started_at}")
+
+
+    if trace.get("thread_id"):
+        st.caption(f"Studio Thread ID: `{trace['thread_id']}`")
+    if trace.get("api_run_id"):
+        st.caption(f"LangGraph Run ID: `{trace['api_run_id']}`")
 
 
 def run_graph_with_trace(

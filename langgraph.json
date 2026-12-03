@@ -11,6 +11,5 @@
   ],
   "graphs": {
     "job_assistant": "./studio_graph.py:graph"
-  },
-  "env": ".env"
+  }
 }

@@ -5,7 +5,7 @@ import re
 import time
 from copy import deepcopy
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Callable
 
 from langchain_core.messages import HumanMessage, SystemMessage
 from langgraph.checkpoint.memory import InMemorySaver
@@ -217,7 +217,18 @@ def confirm_uncertain_job_for_matching(model: Any, result: dict, target_job: dic
     return updated
 #清洗职位名和关键词
 
-def build_workflow(model: Any, search_config: dict[str, Any], *, resume_text: str = "", answers: dict | None = None, use_in_memory_checkpointer: bool = True):
+def build_workflow(
+    model: Any,
+    search_config: dict[str, Any],
+    *,
+    resume_text: str = "",
+    answers: dict | None = None,
+    use_in_memory_checkpointer: bool = True,
+    runtime_config_resolver: Callable[[str], dict[str, Any]] | None = None,
+):
+    def current_search_config() -> dict[str, Any]:
+        return runtime_config_resolver("search") if runtime_config_resolver else search_config
+
     def build_profile(state: WorkflowState) -> dict:
         # Streamlit supplies these through the builder for its session; Studio supplies them
         # as graph input so its run inspector can show the node boundary.
@@ -295,7 +306,8 @@ def build_workflow(model: Any, search_config: dict[str, Any], *, resume_text: st
         return {"search_plan": result}
 #让模型决定搜什么（在157时执行调用ai模型）
     def search_jobs_tool(state: WorkflowState) -> dict:
-        result = call_search_api(state.get("search_plan", {}), {**search_config, "cities": state.get("constraints", {}).get("cities", []), "_retry_count": max(0, int(state.get("search_round", 0)))}, limit=35)
+        active_search_config = current_search_config()
+        result = call_search_api(state.get("search_plan", {}), {**active_search_config, "cities": state.get("constraints", {}).get("cities", []), "_retry_count": max(0, int(state.get("search_round", 0)))}, limit=35)
         existing = state.get("raw_jobs", [])
         normalized = normalize_and_dedupe([*existing, *result])
         for job in normalized:
@@ -325,9 +337,10 @@ def build_workflow(model: Any, search_config: dict[str, Any], *, resume_text: st
 #搜索循环两个路由函数
     def get_job_details(state: WorkflowState) -> dict:
         # Prefer API-provided descriptions; optionally fetch missing details through a configured API template.
+        active_search_config = current_search_config()
         jobs = normalize_and_dedupe(state.get("raw_jobs", []))
-        jobs = fetch_tavily_job_pages(jobs, search_config)
-        detailed_jobs = [fetch_job_detail(job, search_config) for job in jobs]
+        jobs = fetch_tavily_job_pages(jobs, active_search_config)
+        detailed_jobs = [fetch_job_detail(job, active_search_config) for job in jobs]
         for job in detailed_jobs:
             if job.get("salary_min_monthly") is None:
                 salary_text = job.get("salary_text") or extract_salary_text_from_description(job.get("description"))

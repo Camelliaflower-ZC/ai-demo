@@ -17,12 +17,12 @@ uv pip install --python .\.venv\Scripts\python.exe -r .\requirements.txt
 
 ## 配置
 
-`.env.example` 展示配置项名称，所有值均为空。也可以直接在应用「API 设置」页填写：
+`.env.example` 仅保留说明，模型和搜索服务密钥都在应用「API 设置」页填写：
 
 - 模型供应商、模型名称、可选 Base URL、模型 API Key。
 - 岗位搜索 API 类型、URL、Key、请求方法、认证头、响应岗位列表路径和字段映射。
 
-页面输入的 Key 只保存在当前 Streamlit 会话中，不写入 LangGraph State、文件或调用记录。当前搜索适配器按通用 JSON API 格式发送 `queries`、`keywords`、`cities`、`limit` 字段，并读取用户设置的响应 JSON 路径。收到具体岗位 API 文档后，应将请求参数、鉴权、分页、详情读取和字段映射调整为该 API 的实际格式。
+密钥会以 Windows DPAPI 加密存储在本机用户配置目录，不写入代码、LangGraph State 或调用日志。当前搜索适配器按通用 JSON API 格式发送 `queries`、`keywords`、`cities`、`limit` 字段，并读取用户设置的响应 JSON 路径。
 
 ### Firecrawl 网页搜索
 
@@ -37,7 +37,7 @@ src/job_assistant/services.py   LangChain 模型、简历解析、搜索 API 适
 src/job_assistant/processing.py Python 岗位去重、硬筛、权重计算、排序和统计
 src/job_assistant/workflow.py   LangGraph 节点、人工确认中断和搜索重试
 requirements.txt                Python 依赖
-.env.example                    空白环境变量模板
+.env.example                    说明模型/搜索 Key 在页面设置填写
 ```
 
 ## LangGraph 节点
@@ -58,7 +58,7 @@ requirements.txt                Python 依赖
 | `rank_and_aggregate` | 已通过岗位的分维度匹配结果 | Python 加权总分、排序和统计 |
 | `career_plan` | 已通过岗位及最多 5 个待核实/信息不全候选 | 有依据的方向、技能补强和行动计划；标明候选岗位未知项 |
 
-模型调用采用 LangChain `with_structured_output`；简历 PDF/DOCX 文字解析使用 LangChain `Document` 对象。API Key 在构建客户端和搜索适配器时作为会话依赖注入，不进入图状态。搜索 API 调用由独立 `search_jobs_tool` 图节点执行。
+模型调用采用 LangChain `with_structured_output`；简历 PDF/DOCX 文字解析使用 LangChain `Document` 对象。LangGraph API 节点每次调用都从 DPAPI 安全存储中读取模型设置，搜索 API 凭证只在 `search_jobs_tool` 节点调用适配器时使用；都不进入图状态。
 
 ## 筛选、排序和统计规则
 
@@ -84,7 +84,7 @@ In API Settings, choose `Tavily` and paste your Tavily API key. The app calls `h
 
 ### Saving API settings
 
-API form values are drafts until you click `Save Model Service Settings` or `Save Job Search Settings`. Saved values remain available while that demo session is running and across its pages. They are held in session memory, not written to files; restarting the app requires entering credentials again.
+表单中的配置在点击「保存模型服务设置」或「保存岗位搜索设置」后生效。模型和搜索凭证会用 Windows DPAPI 加密保存，页面对应的 LangGraph 节点调用会实时读取；无需填 `.env` 或重启应用。
 
 ### 意向岗位与同类职位名称
 
@@ -99,19 +99,23 @@ API form values are drafts until you click `Save Model Service Settings` or `Sav
 
 ## 在 LangGraph Studio 中调试
 
+此 Streamlit demo 也会调用本机 LangGraph API，与 Studio 连接同一个部署。
+先启动 `langgraph dev`，再在 demo 的「API 设置」中确认地址为 `http://127.0.0.1:2024`。
+上传简历并确认画像后，demo 会在同一个 API Thread 中恢复流程；打开 Studio 的同一部署，按「LangGraph 日志」页显示的 Thread ID 查找这次运行。
+模型和岗位搜索 Key 在 demo 「API 设置」页填写并保存，会用 Windows DPAPI 加密保存到本机用户配置目录；LangGraph 节点在执行时读取，无需填 `.env` 或重启服务。
+
 Studio 是独立的开发调试页面，不是 Streamlit demo 的一个页面。仓库提供 `langgraph.json` 和 `studio_graph.py` 作为 Studio 图入口；实际运行时，Studio 可以展示节点顺序、节点输入/输出、条件分支、搜索重试和 `confirm_profile` 中断。
 
 首次使用时，在 PowerShell 项目目录执行：
 
 ```powershell
-Copy-Item .env.example .env
 uv venv --python 3.12 .venv-studio
 uv pip install --python .\.venv-studio\Scripts\python.exe "langgraph>=0.2,<2.0" "langchain>=0.3,<2.0" "langchain-community>=0.3,<2.0" "langchain-openai>=0.2,<2.0" "pydantic>=2.7,<3.0" "pypdf>=5.0" "docx2txt>=0.8" "requests>=2.32" "langgraph-cli[inmem]>=0.2,<1.0"
 ```
 
-也可以双击 `start_langgraph_studio.cmd`；首次运行会创建 `.env`、打开记事本让你填写配置，并在需要时安装独立的 Studio 依赖。
+也可以双击 `start_langgraph_studio.cmd`；首次运行如果打开 `.env` 记事本，关闭即可；API Key 不在这里填，只在 demo 的「API 设置」页保存。
 
-然后编辑本地 `.env`，填写模型 API 与岗位搜索 API。Studio 使用独立 `.env` 配置，不会读取 Streamlit API 设置页本次会话里的值；不要把 `.env` 提交到 Git。
+运行 demo，在「API 设置」中填写并分别保存模型与搜索服务。Studio 使用的是同一份加密配置；不要在 Studio 输入 JSON、日志或代码中放 API Key。
 
 启动并打开 Studio：
 
@@ -146,4 +150,4 @@ Studio 使用独立的 `.venv-studio`，不会更新或影响 demo 原有的 `.v
 }
 ```
 
-Studio 的运行记录会包含图输入。简历属于个人信息，建议先用脱敏测试内容；API Key 只放在本机 `.env`，不放进 Studio 的输入 JSON。
+Studio 会显示本地 API Thread 的流程状态与输入输出；简历和画像可能出现在图运行记录中，请使用本机并仅使用你能安全访问的简历。API Key 会用 Windows DPAPI 加密，不进入输入 JSON 或日志。

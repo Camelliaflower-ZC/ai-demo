@@ -7,14 +7,15 @@ import uuid
 from pathlib import Path
 
 import streamlit as st
-from langgraph.types import Command
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "src"))
 
 from job_assistant.services import ServiceError, build_chat_model, call_events_since, extract_resume_text, log_call, test_search_connection
-from job_assistant.workflow import build_workflow, confirm_uncertain_job_for_matching
-from job_assistant.workflow_trace import render_workflow_log, run_graph_with_trace
+from job_assistant.runtime_credentials import RuntimeSettingsError, load_runtime_settings, save_runtime_settings
+from job_assistant.langgraph_api import DEFAULT_API_URL, GRAPH_ID, create_langgraph_client, inspect_graph
+from job_assistant.workflow import confirm_uncertain_job_for_matching
+from job_assistant.workflow_trace import render_workflow_log, run_api_graph_with_trace
 
 st.set_page_config(page_title="求职助手", page_icon="✦", layout="wide", initial_sidebar_state="expanded")
 
@@ -64,6 +65,7 @@ def init_state():
         "cfg_firecrawl_key": st.session_state.get("saved_cfg_search_key", st.session_state.get("cfg_search_key", "")),
         "cfg_tavily_key": "", "cfg_custom_search_key": "",
         "cfg_search_method": "POST", "cfg_auth_header": "Authorization", "cfg_auth_prefix": "Bearer",
+        "cfg_langgraph_api_url": DEFAULT_API_URL,
         "cfg_results_path": "jobs", "cfg_details_url": "", "cfg_details_path": "",
         "cfg_source_name": "",
         "cfg_field_mapping": '{"id":"id","title":"title","company":"company","city":"city","salary":"salary","description":"description","work_type":"work_type","posted_at":"posted_at","url":"url"}',
@@ -82,13 +84,19 @@ SEARCH_SETTING_KEYS = (
     "cfg_custom_search_key", "cfg_search_method", "cfg_auth_header", "cfg_auth_prefix",
     "cfg_results_path", "cfg_details_url", "cfg_details_path", "cfg_source_name", "cfg_field_mapping",
 )
+LANGGRAPH_SETTING_KEYS = ("cfg_langgraph_api_url",)
 
 
 def save_api_settings(group: str):
-    keys = MODEL_SETTING_KEYS if group == "model" else SEARCH_SETTING_KEYS
+    keys = MODEL_SETTING_KEYS if group == "model" else (LANGGRAPH_SETTING_KEYS if group == "langgraph" else SEARCH_SETTING_KEYS)
     for key in keys:
         if key in st.session_state:
             st.session_state[f"saved_{key}"] = st.session_state[key]
+    if group in {"model", "search"}:
+        settings = load_runtime_settings(required=False)
+        settings["model"] = get_model_config()
+        settings["search"] = get_search_config()
+        save_runtime_settings(settings)
 
 
 def api_setting(key: str, default: str = "") -> str:
@@ -132,15 +140,25 @@ def get_search_config() -> dict:
 #（86-130）保存api与读取
 
 def missing_setup() -> list[str]:
+    missing = []
     model = get_model_config()
     search = get_search_config()
-    missing = []
-    if not model["provider"]: missing.append("模型供应商")
-    if not model["model"]: missing.append("模型名称")
-    if not model["api_key"]: missing.append("模型 API Key")
-    if not search["api_url"]: missing.append("岗位搜索 API URL")
+    if not api_setting("cfg_langgraph_api_url", DEFAULT_API_URL).strip():
+        missing.append("LangGraph API 地址")
+    if not model["provider"]:
+        missing.append("模型供应商")
+    if not model["model"]:
+        missing.append("模型名称")
+    if not model["api_key"]:
+        missing.append("模型 API Key")
+    if not search["api_url"]:
+        missing.append("岗位搜索 API URL")
     if search["type"] in {"firecrawl", "tavily"} and not search["api_key"]:
         missing.append(f"{search['type'].capitalize()} API Key")
+    try:
+        load_runtime_settings()
+    except RuntimeSettingsError:
+        missing.append("保存模型与岗位搜索设置")
     return missing
 
 
@@ -192,7 +210,7 @@ def profile_page():
                 submitted = st.form_submit_button("生成画像并确认条件", type="primary", disabled=not upload or bool(missing_setup()), use_container_width=True)
             st.caption("偏好用于匹配分析；明确设置的条件用于硬性筛选。简历内容不会写入调用日志。")
             if missing_setup():
-                st.info("开始前请先配置：" + "、".join(missing_setup()) + "。前往「API 设置」填写服务信息。")
+                st.info("开始前请先配置：" + "、".join(missing_setup()) + "。前往「API 设置」填写 LangGraph API 地址。")
             if submitted and upload:
                 call_start, _ = call_events_since()
                 try:
@@ -208,26 +226,26 @@ def profile_page():
                     else:
                         st.session_state.result = None
                         st.session_state.pop("flow_error", None)
-                        model = build_chat_model(get_model_config())
-                        graph = build_workflow(model, get_search_config(), resume_text=resume_text, answers={"additional_context": extras.strip()})
-                        st.session_state.workflow = graph
                         st.session_state.thread_id = str(uuid.uuid4())
-                        config = {"configurable": {"thread_id": st.session_state.thread_id}}
+                        api_url = api_setting("cfg_langgraph_api_url", DEFAULT_API_URL).strip()
+                        client = create_langgraph_client(api_url)
                         with st.spinner("正在提取简历画像…"):
-                            state, trace = run_graph_with_trace(
-                                graph,
-                                {"constraints": constraints, "preferences": preferences,
+                            state, trace = run_api_graph_with_trace(
+                                client,
+                                GRAPH_ID,
+                                st.session_state.thread_id,
+                                {"resume_text": resume_text, "answers": {"additional_context": extras.strip()},
+                                 "constraints": constraints, "preferences": preferences,
                                  "search_round": 0, "raw_jobs": [], "stage": "ready"},
-                                config,
                                 reset=True,
-                                secrets=[get_model_config().get("api_key", ""), get_search_config().get("api_key", "")],
                                 on_update=show_workflow_trace,
                             )
                         st.session_state.workflow_trace = trace
                         call_end, calls = call_events_since(call_start)
                         st.session_state.call_log = calls
                         st.session_state.pending_profile = {"profile": state.get("profile", {}), "constraints": constraints,
-                                                           "preferences": preferences, "role_search_plan": state.get("role_search_plan", {}), "config": config}
+                                                           "preferences": preferences, "role_search_plan": state.get("role_search_plan", {}),
+                                                           "thread_id": st.session_state.thread_id, "api_url": api_url}
                         st.rerun()
                 except Exception as exc:
                     st.error(str(exc))
@@ -236,12 +254,12 @@ def profile_page():
         with st.container(border=True):
             st.markdown("**服务状态**")
             if missing_setup():
-                st.write("⚪ 尚未配置全部服务")
+                st.write("⚪ 尚未完成 API 设置")
                 st.caption("模型服务：" + ("已填写" if get_model_config()["api_key"] else "尚未配置"))
                 st.caption("岗位搜索服务：" + ("已填写" if get_search_config()["api_url"] else "尚未配置"))
             else:
-                st.write("🟢 配置已填写，可准备开始")
-            st.caption("未配置时不会展示演示岗位、虚构分数或模拟图表。")
+                st.write("🟢 API 设置已保存，可以开始")
+            st.caption("主流程会使用 API 设置页已保存的模型和岗位搜索配置。")
         with st.container(border=True):
             st.markdown("**接下来会发生什么**")
             st.markdown("1. AI 提取简历信息，等待你确认画像\n\n2. 搜索真实岗位，必要时最多重试 2 次\n\n3. 筛选岗位、分析匹配度并生成建议")
@@ -274,15 +292,15 @@ def profile_page():
                     "equivalent_titles": clean_lines(equivalent_titles_text),
                     "search_keywords": clean_lines(role_keywords_text),
                 }
-                graph = st.session_state.workflow
+                client = create_langgraph_client(pending.get("api_url", DEFAULT_API_URL))
                 with st.spinner("正在搜索并读取真实岗位"):
-                    result, trace = run_graph_with_trace(
-                        graph,
-                        Command(resume={"profile": profile, "constraints": constraints, "preferences": preferences,
-                                        "role_search_plan": role_search_plan}),
-                        pending["config"],
+                    result, trace = run_api_graph_with_trace(
+                        client,
+                        GRAPH_ID,
+                        pending["thread_id"],
+                        command={"resume": {"profile": profile, "constraints": constraints, "preferences": preferences,
+                                            "role_search_plan": role_search_plan}},
                         trace=st.session_state.get("workflow_trace"),
-                        secrets=[get_model_config().get("api_key", ""), get_search_config().get("api_key", "")],
                         on_update=show_workflow_trace,
                     )
                 st.session_state.workflow_trace = trace
@@ -309,6 +327,7 @@ def api_settings_page():
         "cfg_firecrawl_key": api_setting("cfg_firecrawl_key", api_setting("cfg_search_key")),
         "cfg_tavily_key": "", "cfg_custom_search_key": "",
         "cfg_search_method": "POST", "cfg_auth_header": "Authorization", "cfg_auth_prefix": "Bearer",
+        "cfg_langgraph_api_url": DEFAULT_API_URL,
         "cfg_results_path": "jobs", "cfg_details_url": "", "cfg_details_path": "",
         "cfg_source_name": "",
         "cfg_field_mapping": '{"id":"id","title":"title","company":"company","city":"city","salary":"salary","description":"description","work_type":"work_type","posted_at":"posted_at","url":"url"}',
@@ -316,7 +335,29 @@ def api_settings_page():
     for key, default in widget_defaults.items():
         if key not in st.session_state:
             st.session_state[key] = api_setting(key, default)
-    page_heading("API 设置", "分别配置并测试模型服务与岗位搜索 API。密钥仅保存在当前运行会话中。")
+    page_heading("API 设置", "填写并保存模型服务与岗位搜索 API；密钥会由当前 Windows 账户加密保存。")
+    with st.container(border=True):
+        st.subheader("LangGraph API / Studio")
+        st.caption("求职流程将通过这里的本机 API 运行；Studio 打开同一个 API 部署后，可以查看 demo 创建的真实运行线程。")
+        st.text_input("LangGraph API 地址", key="cfg_langgraph_api_url", placeholder=DEFAULT_API_URL)
+        api_col, test_col = st.columns([1, 1], vertical_alignment="center")
+        with api_col:
+            if st.button("保存 LangGraph API 地址", key="save_langgraph_api", type="primary"):
+                save_api_settings("langgraph")
+                st.success("LangGraph API 地址已保存到本次运行会话。")
+        with test_col:
+            if st.button("测试 LangGraph API", key="test_langgraph_api", disabled=not api_setting("cfg_langgraph_api_url", DEFAULT_API_URL).strip()):
+                try:
+                    client = create_langgraph_client(st.session_state.get("cfg_langgraph_api_url", DEFAULT_API_URL))
+                    topology = inspect_graph(client, GRAPH_ID)
+                    nodes = topology.get("nodes", [])
+                    edges = topology.get("edges", [])
+                    st.session_state.langgraph_api_test = {"ok": True, "nodes": len(nodes), "edges": len(edges)}
+                    st.success(f"连接成功，已读取 `{GRAPH_ID}` 图：{len(nodes)} 个节点、{len(edges)} 条边。")
+                except Exception as exc:
+                    st.session_state.langgraph_api_test = {"ok": False, "error": str(exc)}
+                    st.error(f"LangGraph API 连接失败：{exc}")
+        st.info("模型和搜索 Key 只需在本页填写并点击各自的保存按钮。保存后会由当前 Windows 账户加密，LangGraph API 在节点执行时读取；密钥不会进入 LangGraph State、运行输入或日志，也不需要填写 `.env` 或重启服务。")
     left, right = st.columns(2, gap="medium")
     with left:
         with st.container(border=True):
@@ -327,9 +368,12 @@ def api_settings_page():
             st.selectbox("模型 API 协议", ["自动识别", "Chat Completions", "Responses API"], key="cfg_model_protocol", persist_state="session", help="Codex-LB 配置中的 wire_api = responses 对应 Responses API。")
             st.text_input("模型 API Key", key="cfg_model_key", persist_state="session", type="password", placeholder="留空表示尚未配置")
             if st.button("保存模型服务设置", key="save_model_settings", type="primary"):
-                save_api_settings("model")
-                st.success("模型服务设置已保存到本次运行会话。")
-                st.caption("保存后，这组设置会用于本次运行会话中的模型调用。")
+                try:
+                    save_api_settings("model")
+                    st.success("模型服务已保存，并已安全提供给 LangGraph 主流程。")
+                    st.caption("密钥使用当前 Windows 账户加密保存；无需填写 .env 或重启 LangGraph API。")
+                except RuntimeSettingsError as exc:
+                    st.error(str(exc))
             model_config = get_model_config()
             if st.button("测试模型连接", key="test_model", disabled=not all((model_config["provider"], model_config["model"], model_config["api_key"]))):
                 import time
@@ -370,15 +414,18 @@ def api_settings_page():
                     st.caption("按你的搜索 API 文档设置返回字段映射。API 密钥不会写入此处。")
                     st.text_area("字段映射", key="cfg_field_mapping", persist_state="session", height=130, label_visibility="collapsed")
             if st.button("保存岗位搜索设置", key="save_search_settings", type="primary"):
-                save_api_settings("search")
-                st.success("岗位搜索设置已保存到本次运行会话。")
-                st.caption("保存后，这组设置会用于本次运行会话中的岗位搜索。")
+                try:
+                    save_api_settings("search")
+                    st.success("岗位搜索服务已保存，并已安全提供给 LangGraph 主流程。")
+                    st.caption("密钥使用当前 Windows 账户加密保存；无需填写 .env 或重启 LangGraph API。")
+                except RuntimeSettingsError as exc:
+                    st.error(str(exc))
             search_config = get_search_config()
             search_test_disabled = not search_config["api_url"] or (search_config["type"] in {"firecrawl", "tavily"} and not search_config["api_key"])
             if st.button("测试岗位搜索连接", key="test_search", disabled=search_test_disabled):
                 ok, message = test_search_connection(get_search_config())
                 (st.success if ok else st.error)(message)
-    st.info("Tavily、Firecrawl 和模型 API 是独立服务。请选择已配置的搜索服务，并填写该服务自己的 Key；模型 Key 不能代替搜索 Key。")
+    st.info("模型服务与岗位搜索是独立 API，分别填写和保存对应配置。连接测试用于检查服务；保存的配置也会供 LangGraph 主流程使用。")
 #api设置页
 
 def confirm_job_for_matching(result: dict, job: dict):
@@ -499,65 +546,18 @@ def matches_page():
         st.caption("这些真实岗位仍保留在结果中，也可作为职业建议参考。核实并确认符合后，可以加入匹配排序。")
         for incomplete_index, job in enumerate(incomplete[:5]):
             assessment = job.get("pending_analysis", {})
-            with st.expander(f"{job.get('title') or '职位未知'}　·　{job.get('company') or '公司未知'}"):
-                st.write(f"地点：{job.get('city') or '未知'}　|　薪资：{job.get('salary_text') or '薪资未知'}")
-                st.write("缺失信息：" + "、".join(job.get("missing_hard_conditions") or job.get("unknown_fields", [])))
-                if assessment.get("summary"):
-                    st.markdown("**AI 定性参考：**" + assessment["summary"])
-                if assessment.get("resume_evidence"):
-                    st.caption("简历依据：" + "；".join(assessment["resume_evidence"]))
-                if assessment.get("job_evidence"):
-                    st.caption("岗位依据：" + "；".join(assessment["job_evidence"]))
-                if assessment.get("gaps"):
-                    st.caption("待核实或能力差距：" + "；".join(assessment["gaps"]))
-                if job.get("source_url"):
-                    st.markdown(f"来源：[{job.get('source_name')}]({job['source_url']})")
-                if st.button("我已核实符合，加入匹配", key=f"confirm_incomplete_{incomplete_index}", type="primary"):
-                    confirm_job_for_matching(result, job)
-    excluded = result.get("excluded_jobs", [])
-    if excluded:
-        with st.expander(f"未通过硬性筛选的岗位（{len(excluded)}）"):
-            st.caption("每条岗位都显示来源、程序识别字段、未提取字段和排除原因。点击来源可核对岗位原文。")
-            for job in excluded:
-                title = job.get("title") or "职位未知"
-                company = job.get("company") or "公司未知"
-                with st.container(border=True):
-                    st.markdown(f"**{title}** · {company}")
-                    st.write("未通过原因：" + "；".join(job.get("excluded_reasons", [])))
-                    display_fields = (
-                        ("city", "地点"),
-                        ("salary_text", "薪资"),
-                        ("work_type", "工作类型"),
-                        ("education_requirement", "学历要求"),
-                        ("experience_requirement", "工作年限要求"),
-                    )
-                    recognized = [f"{label}：{job[key]}" for key, label in display_fields if job.get(key)]
-                    st.caption("程序识别字段：" + ("；".join(recognized) if recognized else "未识别到可显示字段"))
-                    unknown_fields = job.get("unknown_fields", [])
-                    if unknown_fields:
-                        st.caption("未提取或未知字段：" + "、".join(unknown_fields))
-                    evidence = job.get("field_evidence", {})
-                    if evidence:
-                        st.caption("字段原文依据：" + "；".join(f"{name}：{quote}" for name, quote in evidence.items()))
-                    if job.get("source_url"):
-                        st.markdown(f"来源：[{job.get('source_name') or '查看原始岗位页面'}]({job['source_url']})")
-                    else:
-                        st.caption(f"来源：{job.get('source_name') or '未知'}；搜索结果没有提供原始链接。")
-    non_job_results = result.get("non_job_results", [])
-    if non_job_results:
-        with st.expander(f"已过滤疑似招聘文章或聚合页（{len(non_job_results)}）"):
-            st.caption("这些搜索结果的标题像岗位介绍、招聘资讯或聚合页，因此不计入岗位数和筛选统计。")
-            for item in non_job_results:
-                st.markdown(f"**{item.get('title') or '标题未知'}**：{item.get('non_job_reason', '非具体职位页面')}")
-                if item.get("source_url"):
-                    st.markdown(f"来源：[{item.get('source_name')}]({item['source_url']})")
-    with st.expander("本次调用记录"):
+    with st.expander("\u672c\u6b21\u8c03\u7528\u8bb0\u5f55"):
         calls = st.session_state.get("call_log", [])
-        st.caption(f"模型/工具调用共 {len(calls)} 次；搜索轮次 {result.get('search_round', 0)}。记录不含密钥和简历正文。")
-        if calls:
-            st.dataframe(calls, use_container_width=True, hide_index=True)
+        api_trace = st.session_state.get("workflow_trace") or {}
+        if api_trace.get("thread_id"):
+            st.caption(f"LangGraph \u8282\u70b9\u6267\u884c {len(api_trace.get('events', []))} \u6b21\uff1b\u641c\u7d22\u8f6e\u6b21 {result.get('search_round', 0)}\u3002")
+            st.caption("\u5b8c\u6574\u8282\u70b9\u8f93\u5165\u8f93\u51fa\u89c1 LangGraph \u65e5\u5fd7\u9875\u6216 Studio\uff1b\u6a21\u578b\u548c\u641c\u7d22\u8c03\u7528\u660e\u7ec6\u5728\u8fd0\u884c langgraph dev \u7684\u7ec8\u7aef\u65e5\u5fd7\u4e2d\u67e5\u770b\u3002")
         else:
-            st.caption("本次没有可显示的调用记录。")
+            st.caption(f"\u6a21\u578b/\u5de5\u5177\u8c03\u7528\u5171 {len(calls)} \u6b21\uff1b\u641c\u7d22\u8f6e\u6b21 {result.get('search_round', 0)}\u3002\u8bb0\u5f55\u4e0d\u542b\u5bc6\u94a5\u548c\u7b80\u5386\u6b63\u6587\u3002")
+            if calls:
+                st.dataframe(calls, use_container_width=True, hide_index=True)
+            else:
+                st.caption("\u672c\u6b21\u6ca1\u6709\u53ef\u663e\u793a\u7684\u8c03\u7528\u8bb0\u5f55\u3002")
 #匹配结果匹配页
 
 def career_page():
@@ -624,7 +624,7 @@ def main():
         else:
             page = st.radio("主导航", ["求职画像", "岗位匹配", "职业规划", "API 设置"], key="page", label_visibility="collapsed")
         st.divider()
-        st.caption("简历和密钥仅用于当前运行会话。")
+        st.caption("简历保留在当前会话；API 密钥以 Windows 账户加密保存。")
     if page == "求职画像": profile_page()
     elif page == "岗位匹配": matches_page()
     elif page == "职业规划": career_page()
