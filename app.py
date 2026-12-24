@@ -180,6 +180,28 @@ def open_workflow_log(from_page: str):
     st.rerun()
 
 
+PROFILE_DEFAULTS = {
+    "role": "", "cities": "", "min_salary": 0.0, "work_type": "不限",
+    "education": "不限", "experience": 0, "industries": "", "skills": "", "extras": "",
+}
+
+
+def save_profile_field(field: str):
+    st.session_state[f"saved_profile_{field}"] = st.session_state[f"profile_{field}"]
+
+
+def save_profile_upload():
+    upload = st.session_state.get(f"profile_upload_{st.session_state.get('profile_upload_generation', 0)}")
+    st.session_state["saved_profile_upload"] = (
+        {"name": upload.name, "data": upload.getvalue()} if upload else None
+    )
+
+
+def clear_profile_upload():
+    st.session_state["saved_profile_upload"] = None
+    st.session_state["profile_upload_generation"] = st.session_state.get("profile_upload_generation", 0) + 1
+
+
 def profile_page():
     page_heading("创建你的求职画像", "上传简历并设置目标，AI 会基于真实岗位信息为你分析匹配度。")
     if st.session_state.get("workflow_trace") and st.button("查看本次运行日志", icon=":material/account_tree:", key="open_log_from_profile"):
@@ -188,33 +210,46 @@ def profile_page():
     with left:
         with st.container(border=True):
             card_section("简历", "第 1 步，共 2 步")
-            upload = st.file_uploader("上传你的简历", type=["pdf", "docx"], help="支持 PDF、DOCX。画像生成后，你可以检查和修改提取内容。")
+            upload_key = f"profile_upload_{st.session_state.get('profile_upload_generation', 0)}"
+            upload = st.file_uploader("上传你的简历", type=["pdf", "docx"], key=upload_key,
+                                      on_change=save_profile_upload,
+                                      help="支持 PDF、DOCX。画像生成后，你可以检查和修改提取内容。")
+            saved_upload = st.session_state.get("saved_profile_upload")
+            if saved_upload and not upload:
+                st.caption(f"当前会话已保存简历：{saved_upload['name']}")
+                st.button("移除已保存的简历", on_click=clear_profile_upload, key="clear_profile_upload")
             st.divider()
             card_section("求职条件", "第 2 步，共 2 步")
-            with st.form("search_preferences"):
-                role = st.text_input("意向岗位", placeholder="例如：Python 后端工程师")
-                city_text = st.text_input("工作城市（可多选，用逗号分隔）", placeholder="例如：杭州、上海")
-                c1, c2 = st.columns(2)
-                with c1:
-                    min_salary_k = st.number_input("最低可接受月薪（k；10 表示 1 万元，可选）", min_value=0.0, value=0.0, step=1.0, format="%g")
-                    work_type = st.selectbox("工作类型", ["不限", "全职", "兼职", "实习", "远程"])
-                    education = st.selectbox("我的最高学历（可选）", ["不限", "高中", "中专", "大专", "本科", "硕士", "博士"])
-                with c2:
-                    exp_years = st.number_input(
-                        "我的工作经验年数（可选）", min_value=0, max_value=50, value=0, step=1,
-                        help="只有岗位明确要求的最低年限高于你的经验时才排除。岗位要求2–5年时按最低年限2年判断；优先或加分要求不排除。",
-                    )
-                    industries = st.text_input("偏好行业（逗号分隔）", placeholder="例如：人工智能、金融科技")
-                    skills = st.text_input("偏好技能（逗号分隔）", placeholder="例如：Python、LangGraph")
-                extras = st.text_area("其他偏好", placeholder="公司规模、发展空间等", height=72)
-                submitted = st.form_submit_button("生成画像并确认条件", type="primary", disabled=not upload or bool(missing_setup()), use_container_width=True)
+            for field, default in PROFILE_DEFAULTS.items():
+                key = f"profile_{field}"
+                if key not in st.session_state:
+                    st.session_state[key] = st.session_state.get(f"saved_profile_{field}", default)
+
+            role = st.text_input("意向岗位", placeholder="例如：Python 后端工程师", key="profile_role", on_change=save_profile_field, args=("role",))
+            city_text = st.text_input("工作城市（可多选，用逗号分隔）", placeholder="例如：杭州、上海", key="profile_cities", on_change=save_profile_field, args=("cities",))
+            c1, c2 = st.columns(2)
+            with c1:
+                min_salary_k = st.number_input("最低可接受月薪（k；10 表示 1 万元，可选）", min_value=0.0, step=1.0, format="%g", key="profile_min_salary", on_change=save_profile_field, args=("min_salary",))
+                work_type = st.selectbox("工作类型", ["不限", "全职", "兼职", "实习", "远程"], key="profile_work_type", on_change=save_profile_field, args=("work_type",))
+                education = st.selectbox("我的最高学历（可选）", ["不限", "高中", "中专", "大专", "本科", "硕士", "博士"], key="profile_education", on_change=save_profile_field, args=("education",))
+            with c2:
+                exp_years = st.number_input(
+                    "我的工作经验年数（可选）", min_value=0, max_value=50, step=1,
+                    key="profile_experience", on_change=save_profile_field, args=("experience",),
+                    help="只有岗位明确要求的最低年限高于你的经验时才排除。岗位要求2–5年时按最低年限2年判断；优先或加分要求不排除。",
+                )
+                industries = st.text_input("偏好行业（逗号分隔）", placeholder="例如：人工智能、金融科技", key="profile_industries", on_change=save_profile_field, args=("industries",))
+                skills = st.text_input("偏好技能（逗号分隔）", placeholder="例如：Python、LangGraph", key="profile_skills", on_change=save_profile_field, args=("skills",))
+            extras = st.text_area("其他偏好", placeholder="公司规模、发展空间等", height=72, key="profile_extras", on_change=save_profile_field, args=("extras",))
+            submitted = st.button("生成画像并确认条件", type="primary", disabled=not saved_upload or bool(missing_setup()), width="stretch")
+            st.caption("求职条件和简历会在当前会话中自动保存，切换页面后可继续填写。")
             st.caption("偏好用于匹配分析；明确设置的条件用于硬性筛选。简历内容不会写入调用日志。")
             if missing_setup():
                 st.info("开始前请先配置：" + "、".join(missing_setup()) + "。前往「API 设置」填写 LangGraph API 地址。")
-            if submitted and upload:
+            if submitted and saved_upload:
                 call_start, _ = call_events_since()
                 try:
-                    resume_text = extract_resume_text(upload.name, upload.getvalue())
+                    resume_text = extract_resume_text(saved_upload["name"], saved_upload["data"])
                     constraints = {"role": role.strip(), "cities": [x.strip() for x in city_text.replace("，", ",").split(",") if x.strip()],
                                    "minimum_salary": (min_salary_k * 1000 if min_salary_k else None), "work_type": "" if work_type == "不限" else work_type,
                                    "education": "" if education == "不限" else education,
