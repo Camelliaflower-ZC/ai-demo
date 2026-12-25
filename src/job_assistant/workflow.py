@@ -4,6 +4,7 @@ import json
 import re
 import time
 from copy import deepcopy
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any, Callable
 
@@ -296,18 +297,15 @@ def build_workflow(
         # per round so up to the original title plus eight AI suggestions can be
         # searched across the existing three-round limit.
         role_batch = role_terms[round_number * 4:(round_number + 1) * 4]
-        search_extras = list(dict.fromkeys([
-            *role_search_plan.get("search_keywords", []),
-            *plan.skill_terms,
-            *plan.industry_terms,
-        ]))[:3]
-        role_queries = [" ".join([term, *search_extras[:1]]) for term in role_batch]
+        role_queries = list(role_batch)
         result["queries"] = list(dict.fromkeys([*role_queries, *result.get("queries", [])]))[:5]
         return {"search_plan": result}
 #让模型决定搜什么（在157时执行调用ai模型）
     def search_jobs_tool(state: WorkflowState) -> dict:
         active_search_config = current_search_config()
-        result = call_search_api(state.get("search_plan", {}), {**active_search_config, "cities": state.get("constraints", {}).get("cities", []), "_retry_count": max(0, int(state.get("search_round", 0)))}, limit=35)
+        round_number = int(state.get("search_round", 0))
+        round_limit = (12, 12, 11)[min(round_number, 2)] if str(active_search_config.get("type", "")).casefold() == "tavily" else 35
+        result = call_search_api(state.get("search_plan", {}), {**active_search_config, "cities": state.get("constraints", {}).get("cities", []), "_retry_count": max(0, round_number)}, limit=round_limit)
         existing = state.get("raw_jobs", [])
         normalized = normalize_and_dedupe([*existing, *result])
         for job in normalized:
@@ -425,7 +423,8 @@ def build_workflow(
         targets = ([(job, passing_output) for job in passing_jobs]
                    + [(job, pending_output) for job in pending_jobs]
                    + [(job, incomplete_output) for job in incomplete_jobs])
-        for job, destination in targets:
+        def analyze_target(target: tuple[dict, list]) -> tuple[dict, list]:
+            job, destination = target
             source_text = "\n".join((str(job.get("title") or ""), str(job.get("description") or "")[:9000]))
             requirements = _invoke_structured(model, JobRequirements,
                 "你只从岗位描述中提取要求，未明确写出的内容填未知，不要猜测补全。如果页面明确标出招聘公司，返回 company_name 并提供 company_evidence 原文引用；如果只出现招聘平台名称、页面域名或不确定的线索，company_name 留空。不得使用外部知识推断公司。其他岗位要求也只从原文提取，未写明的填未知。",
@@ -440,35 +439,40 @@ def build_workflow(
                     and normalized_evidence in normalized_source):
                 enriched["company"] = company
                 enriched["unknown_fields"] = [field for field in enriched.get("unknown_fields", []) if field not in {"company", "公司"}]
-            destination.append(enriched)
+            return enriched, destination
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            for enriched, destination in executor.map(analyze_target, targets):
+                destination.append(enriched)
         return {"analyzed_jobs": passing_output, "pending_jobs": pending_output, "incomplete_jobs": incomplete_output}
 
     def analyze_uncertain_jobs(state: WorkflowState) -> dict:
         """Analyze incomplete candidates too, so they remain useful downstream."""
-        def assess(jobs: list[dict], destination: list[dict]) -> None:
-            for job in jobs:
-                assessment = _invoke_structured(model, PendingJobAssessment,
-                    "根据用户简历证据和岗位原文，对硬性条件信息不完整的真实岗位做定性参考分析。"
-                    "不得把未知字段当成符合或不符合，不生成总分；列出简历证据、岗位证据和需要核实的差距。",
-                    json.dumps({
-                        "profile": state.get("profile", {}),
-                        "preferences": state.get("preferences", {}),
-                        "title": job.get("title"),
-                        "description": str(job.get("description") or "")[:9000],
-                        "requirements": job.get("requirements", {}),
-                        "missing_hard_conditions": job.get("missing_hard_conditions", []),
-                    }, ensure_ascii=False), "analyze_uncertain_jobs")
-                destination.append({**job, "pending_analysis": assessment.model_dump()})
+        def assess(job: dict) -> dict:
+            assessment = _invoke_structured(model, PendingJobAssessment,
+                "根据用户简历证据和岗位原文，对硬性条件信息不完整的真实岗位做定性参考分析。"
+                "不得把未知字段当成符合或不符合，不生成总分；列出简历证据、岗位证据和需要核实的差距。",
+                json.dumps({
+                    "profile": state.get("profile", {}),
+                    "preferences": state.get("preferences", {}),
+                    "title": job.get("title"),
+                    "description": str(job.get("description") or "")[:9000],
+                    "requirements": job.get("requirements", {}),
+                    "missing_hard_conditions": job.get("missing_hard_conditions", []),
+                }, ensure_ascii=False), "analyze_uncertain_jobs")
+            return {**job, "pending_analysis": assessment.model_dump()}
 
         pending_output: list[dict] = []
         incomplete_output: list[dict] = []
-        assess(state.get("pending_jobs", []), pending_output)
-        assess(state.get("incomplete_jobs", []), incomplete_output)
+        pending_jobs = state.get("pending_jobs", [])
+        incomplete_jobs = state.get("incomplete_jobs", [])
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            assessed = list(executor.map(assess, [*pending_jobs, *incomplete_jobs]))
+        pending_output.extend(assessed[:len(pending_jobs)])
+        incomplete_output.extend(assessed[len(pending_jobs):])
         return {"pending_jobs": pending_output, "incomplete_jobs": incomplete_output}
 
     def match_jobs(state: WorkflowState) -> dict:
-        output = []
-        for job in state.get("analyzed_jobs", []):
+        def match_one(job: dict) -> dict:
             result = _invoke_structured(model, JobMatch,
                 "按能力、职责、背景、发展方向、可迁移经验五维对照画像与岗位。每维给0-100分、依据、简历证据、岗位要求和差距。没有证据则写信息不足，不评价性格或潜力。不要计算加权总分。"
                 "用户允许搜索相关或相邻的 AI 岗位，因此不得仅因岗位名称与目标名称不同就判为不匹配；要结合岗位职责、AI 实际应用和用户简历评估相关度。"
@@ -481,7 +485,9 @@ def build_workflow(
                     "preferences": state.get("preferences", {}),
                     "requirements": job.get("requirements", {}),
                 }, ensure_ascii=False), "match_jobs")
-            output.append({**job, "match": result.model_dump()})
+            return {**job, "match": result.model_dump()}
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            output = list(executor.map(match_one, state.get("analyzed_jobs", [])))
         return {"analyzed_jobs": output}
 #模型评估职位匹配（invoke254、290、310、332）
     def rank_and_aggregate(state: WorkflowState) -> dict:

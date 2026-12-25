@@ -108,7 +108,7 @@ def normalize_and_dedupe(jobs: list[dict]) -> list[dict]:
 
 
 _NON_JOB_TITLE_PATTERNS = (
-    re.compile(r"有哪些机会|有什么机会|是什么|做什么(?:的)?|工作内容描述|岗位解读|招聘指南|求职攻略|行业前景|就业前景|最新岗位|招聘网|招聘.{0,8}人才|人才网", re.I),
+    re.compile(r"有哪些机会|有什么机会|是什么|做什么(?:的)?|工作内容描述|岗位解读|招聘指南|求职攻略|行业前景|就业前景|岗位趋势分析|最新岗位|招聘网|招聘.{0,8}人才|人才网", re.I),
 )
 
 
@@ -122,6 +122,12 @@ def split_job_pages(jobs: list[dict]) -> tuple[list[dict], list[dict]]:
             job["non_job_reason"] = "标题显示为招聘资讯、岗位介绍或招聘聚合页，不是具体职位"
             non_job_pages.append(job)
         else:
+            if job.get("source_name") in {"Tavily 网页搜索", "Firecrawl 网页搜索"} or job.get("web_search_result"):
+                text = title + "\n" + str(job.get("description") or "")
+                has_duties = bool(re.search(r"岗位职责|工作职责|职位描述|工作内容", text))
+                has_requirements = bool(re.search(r"任职要求|岗位要求|职位要求|任职资格", text))
+                if not (has_duties and has_requirements):
+                    job["page_verification_needed"] = True
             job_pages.append(job)
     return job_pages, non_job_pages
 
@@ -167,6 +173,8 @@ def filter_hard_constraints(jobs: list[dict], constraints: dict, aliases: list[s
             for field in job.get("unknown_fields", [])
             if field in field_labels and field in hard_condition_fields
         ]
+        if job.get("page_verification_needed"):
+            unknown.append("是否为具体招聘岗位")
         display_unknowns = [field_labels.get(field, field) for field in job.get("unknown_fields", [])]
         if explicit_location:
             job["unknown_fields"] = [

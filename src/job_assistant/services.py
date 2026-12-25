@@ -198,8 +198,12 @@ def _search_tavily(plan: dict, config: dict[str, Any], limit: int) -> list[dict]
     output: list[dict] = []
     seen_urls: set[str] = set()
     try:
-        for query in queries:
-            search_query = f"{query} 招聘 岗位 {' '.join(cities[:3])}".strip()
+        for query_index, query in enumerate(queries):
+            city = cities[query_index % len(cities)] if cities else ""
+            search_query = f"{city} {query} 招聘 职位".strip()
+            query_limit = limit // len(queries) + (1 if query_index < limit % len(queries) else 0)
+            if not query_limit:
+                break
             response = requests.post(
                 url,
                 headers={"Content-Type": "application/json", "Accept": "application/json"},
@@ -208,7 +212,7 @@ def _search_tavily(plan: dict, config: dict[str, Any], limit: int) -> list[dict]
                     "query": search_query,
                     "topic": "general",
                     "search_depth": "basic",
-                    "max_results": min(20, max(5, limit - len(output))),
+                    "max_results": min(20, max(5, query_limit)),
                     "include_answer": False,
                     "include_raw_content": True,
                 },
@@ -219,6 +223,7 @@ def _search_tavily(plan: dict, config: dict[str, Any], limit: int) -> list[dict]
             rows = data.get("results", []) if isinstance(data, dict) else []
             if not isinstance(rows, list):
                 raise ServiceError("Tavily 响应中没有可识别的 results 列表。")
+            added_for_query = 0
             for row in rows:
                 if not isinstance(row, dict):
                     continue
@@ -233,12 +238,14 @@ def _search_tavily(plan: dict, config: dict[str, Any], limit: int) -> list[dict]
                     "description": str(content), "work_type": None,
                     "posted_at": row.get("published_date"),
                     "source_name": config.get("source_name") or "Tavily 网页搜索",
+                    "web_search_result": True,
                     "source_url": str(source_url), "external_id": None,
                     "collected_at": datetime.now(timezone.utc).isoformat(),
                     "unknown_fields": ["company", "city", "salary_text", "work_type"] + (["description"] if not content else []) + (["posted_at"] if not row.get("published_date") else []),
                     "excluded_reasons": [], "incomplete": False,
                 })
-                if len(output) >= limit:
+                added_for_query += 1
+                if len(output) >= limit or added_for_query >= query_limit:
                     break
             if len(output) >= limit:
                 break

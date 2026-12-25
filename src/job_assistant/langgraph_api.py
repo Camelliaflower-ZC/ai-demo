@@ -14,13 +14,13 @@ class LangGraphAPIError(RuntimeError):
     """Raised when the local LangGraph API cannot serve the configured graph."""
 
 
-def create_langgraph_client(api_url: str = DEFAULT_API_URL):
+def create_langgraph_client(api_url: str = DEFAULT_API_URL, *, timeout: float | None = None):
     url = str(api_url or DEFAULT_API_URL).strip().rstrip("/")
     if not url.startswith(("http://", "https://")):
         raise LangGraphAPIError("LangGraph API 地址必须以 http:// 或 https:// 开头。")
     # This local API should not inherit a model/search/LangSmith key from the shell.
     # Let the SDK's longer streaming timeout accommodate model calls within a node.
-    return get_sync_client(url=url, api_key=None)
+    return get_sync_client(url=url, api_key=None, timeout=timeout)
 
 
 def inspect_graph(client: Any, graph_id: str = GRAPH_ID) -> dict[str, Any]:

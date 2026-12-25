@@ -15,7 +15,7 @@ from job_assistant.services import ServiceError, build_chat_model, call_events_s
 from job_assistant.runtime_credentials import RuntimeSettingsError, load_runtime_settings, save_runtime_settings
 from job_assistant.langgraph_api import DEFAULT_API_URL, GRAPH_ID, create_langgraph_client, inspect_graph
 from job_assistant.workflow import confirm_uncertain_job_for_matching
-from job_assistant.workflow_trace import render_workflow_log, run_api_graph_with_trace
+from job_assistant.workflow_trace import NODE_LABELS, render_workflow_log, run_api_graph_with_trace
 
 st.set_page_config(page_title="求职助手", page_icon="✦", layout="wide", initial_sidebar_state="expanded")
 
@@ -328,7 +328,13 @@ def profile_page():
                     "search_keywords": clean_lines(role_keywords_text),
                 }
                 client = create_langgraph_client(pending.get("api_url", DEFAULT_API_URL))
-                with st.spinner("正在搜索并读取真实岗位"):
+                progress = st.empty()
+                def update_search_progress(trace):
+                    show_workflow_trace(trace)
+                    node = trace.get("active_node")
+                    if node:
+                        progress.info(f"当前进度：{NODE_LABELS.get(node, node)}。岗位较多时，分析和匹配需要一些时间。")
+                with st.spinner("正在搜索、分析并匹配岗位，请勿重复提交"):
                     result, trace = run_api_graph_with_trace(
                         client,
                         GRAPH_ID,
@@ -336,8 +342,9 @@ def profile_page():
                         command={"resume": {"profile": profile, "constraints": constraints, "preferences": preferences,
                                             "role_search_plan": role_search_plan}},
                         trace=st.session_state.get("workflow_trace"),
-                        on_update=show_workflow_trace,
+                        on_update=update_search_progress,
                     )
+                progress.empty()
                 st.session_state.workflow_trace = trace
                 _, calls = call_events_since(call_start)
                 st.session_state.call_log = [*st.session_state.get("call_log", []), *calls]
@@ -383,15 +390,16 @@ def api_settings_page():
         with test_col:
             if st.button("测试 LangGraph API", key="test_langgraph_api", disabled=not api_setting("cfg_langgraph_api_url", DEFAULT_API_URL).strip()):
                 try:
-                    client = create_langgraph_client(st.session_state.get("cfg_langgraph_api_url", DEFAULT_API_URL))
-                    topology = inspect_graph(client, GRAPH_ID)
+                    with st.spinner("正在检查 LangGraph 服务连接…"):
+                        client = create_langgraph_client(st.session_state.get("cfg_langgraph_api_url", DEFAULT_API_URL), timeout=5)
+                        topology = inspect_graph(client, GRAPH_ID)
                     nodes = topology.get("nodes", [])
                     edges = topology.get("edges", [])
                     st.session_state.langgraph_api_test = {"ok": True, "nodes": len(nodes), "edges": len(edges)}
                     st.success(f"连接成功，已读取 `{GRAPH_ID}` 图：{len(nodes)} 个节点、{len(edges)} 条边。")
                 except Exception as exc:
                     st.session_state.langgraph_api_test = {"ok": False, "error": str(exc)}
-                    st.error(f"LangGraph API 连接失败：{exc}")
+                    st.error(f"LangGraph API 连接失败，请确认服务已启动且地址正确。详情：{exc}")
         st.info("模型和搜索 Key 只需在本页填写并点击各自的保存按钮。保存后会由当前 Windows 账户加密，LangGraph API 在节点执行时读取；密钥不会进入 LangGraph State、运行输入或日志，也不需要填写 `.env` 或重启服务。")
     left, right = st.columns(2, gap="medium")
     with left:
@@ -520,7 +528,7 @@ def matches_page():
             salary_note = "　·　薪资范围部分覆盖最低可接受月薪" if job.get("salary_fit_status") == "overlap" else ""
             review_badge = " · 你已核实" if job.get("user_confirmed") else ""
             with st.expander(f"{index}. {job.get('title') or '职位未知'}　·　{job.get('company') or '公司未知'}　·　{score if score is not None else '—'} 分{review_badge}{salary_note}"):
-                st.write(f"地点：{job.get('city') or '未知'}　|　薪资：{job.get('salary_text') or '薪资未知'}　|　发布时间：{job.get('posted_at') or '未知'}")
+                st.write(f"地点：{job.get('city') or '未知'}　|　薪资：{job.get('salary_text') or '薪资未知'}　|　页面发布时间：{job.get('posted_at') or '未知'}")
                 if job.get("user_confirmed"):
                     st.caption("你已核实该岗位符合所选硬性条件并加入匹配；系统保留原缺失字段，不会伪装为自动提取。")
                     if job.get("missing_hard_conditions"):
@@ -553,13 +561,14 @@ def matches_page():
         st.write("、".join(f"{name} {count}" for name, count in stats.get("work_type_distribution", {}).items()) or "暂无")
     pending = result.get("pending_jobs", [])
     if pending:
-        st.subheader("待核实岗位（仅缺 1 项硬条件）")
+        st.subheader("待核实岗位（缺 1 项信息）")
         st.caption("打开来源核对后，若确认符合你的条件，点击“我已核实符合，加入匹配”。岗位会重新计算匹配度并更新职业建议；未知字段仍保留标记。")
         for pending_index, job in enumerate(pending):
             missing = job.get("missing_hard_conditions", [])
-            assessment = job.get("pending_analysis", {})
+            assessment = job.get("pending_analysis") or {}
             with st.expander(f"{job.get('title') or '职位未知'}　·　{job.get('company') or '公司未知'}　·　待核实：{'、'.join(missing) or '条件未知'}"):
                 st.write(f"地点：{job.get('city') or '未知'}　|　薪资：{job.get('salary_text') or '薪资未知'}　|　工作类型：{job.get('work_type') or '未知'}")
+                st.caption(f"页面发布时间：{job.get('posted_at') or '未知'}")
                 if assessment.get("summary"):
                     st.markdown("**AI 定性分析：**" + assessment["summary"])
                 if assessment.get("resume_evidence"):
@@ -578,9 +587,17 @@ def matches_page():
     incomplete = result.get("incomplete_jobs", [])
     if incomplete:
         st.subheader("信息不全但较接近的岗位")
-        st.caption("这些真实岗位仍保留在结果中，也可作为职业建议参考。核实并确认符合后，可以加入匹配排序。")
+        st.caption("以下结果仍需核实。确认是具体岗位且符合条件后，可以加入匹配排序。")
         for incomplete_index, job in enumerate(incomplete[:5]):
-            assessment = job.get("pending_analysis", {})
+            assessment = job.get("pending_analysis") or {}
+            with st.expander(f"{job.get('title') or '职位未知'}　·　待核实：{'、'.join(job.get('missing_hard_conditions', []))}"):
+                st.write(f"地点：{job.get('city') or '未知'}　|　薪资：{job.get('salary_text') or '薪资未知'}　|　页面发布时间：{job.get('posted_at') or '未知'}")
+                if assessment.get("summary"):
+                    st.markdown("**AI 定性分析：**" + assessment["summary"])
+                if job.get("source_url"):
+                    st.markdown(f"来源：[{job.get('source_name') or '原始页面'}]({job['source_url']})")
+                if st.button("我已核实符合，加入匹配", key=f"confirm_incomplete_{incomplete_index}"):
+                    confirm_job_for_matching(result, job)
     with st.expander("\u672c\u6b21\u8c03\u7528\u8bb0\u5f55"):
         calls = st.session_state.get("call_log", [])
         api_trace = st.session_state.get("workflow_trace") or {}
@@ -630,7 +647,7 @@ def career_page():
                     st.caption("仍缺少或未提取的信息：" + "、".join(missing))
                 if job.get("user_confirmed"):
                     st.caption("你已核实该岗位符合所选硬性条件；系统保留原来的未知字段记录。")
-                assessment = job.get("pending_analysis", {})
+                assessment = job.get("pending_analysis") or {}
                 if assessment.get("summary"):
                     st.caption("AI 参考分析：" + assessment["summary"])
                 if job.get("source_url"):
