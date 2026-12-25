@@ -215,13 +215,18 @@ def run_api_graph_with_trace(
                 update_ui()
                 continue
             if event_name == "error":
-                trace["error"] = _redact(str(data.get("error", data)), secret_values)
+                detail = (data.get("message") or data.get("detail") or data.get("error") or data) if isinstance(data, dict) else data
+                trace["error"] = _redact(str(detail), secret_values)
                 trace["status"] = "error"
                 update_ui()
                 continue
             if event_name != "debug":
                 if event_name == "end" and isinstance(data, dict) and data.get("status") not in {None, "success"}:
-                    trace["error"] = _redact(str(data.get("error") or data.get("status")), secret_values)
+                    detail = data.get("message") or data.get("detail") or data.get("error")
+                    if detail and str(detail).lower() != "error":
+                        trace["error"] = _redact(str(detail), secret_values)
+                    elif not trace.get("error"):
+                        trace["error"] = "LangGraph 运行失败，请查看失败节点的错误信息。"
                     trace["status"] = "error"
                     update_ui()
                 continue
@@ -283,7 +288,10 @@ def run_api_graph_with_trace(
         next_nodes = snapshot.get("next", []) if isinstance(snapshot, dict) else []
         interrupts = snapshot.get("interrupts", []) if isinstance(snapshot, dict) else []
         if trace.get("status") == "error":
-            pass
+            for task in snapshot.get("tasks", []) if isinstance(snapshot, dict) else []:
+                if isinstance(task, dict) and task.get("error"):
+                    trace["error"] = _redact(str(task["error"]), secret_values)
+                    break
         elif interrupts or "confirm_profile" in next_nodes:
             trace["status"] = "waiting_confirmation"
         elif next_nodes:

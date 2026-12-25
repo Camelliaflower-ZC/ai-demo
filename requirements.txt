@@ -8,3 +8,4 @@ pydantic>=2.7,<3.0
 pypdf>=5.0
 docx2txt>=0.8
 requests>=2.32
+mcp>=2.3,<3

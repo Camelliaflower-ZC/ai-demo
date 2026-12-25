@@ -7,3 +7,4 @@ pypdf>=5.0
 docx2txt>=0.8
 requests>=2.32
 langgraph-cli[inmem]>=0.2,<1.0
+mcp>=2.3,<3

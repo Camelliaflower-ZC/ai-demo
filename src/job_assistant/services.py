@@ -185,6 +185,47 @@ def _search_firecrawl(plan: dict, config: dict[str, Any], limit: int) -> list[di
         raise
 #调用firecrawl的搜索接口
 
+
+def _call_tavily_mcp(api_key: str, tool_name: str, arguments: dict[str, Any]) -> dict:
+    """Call the Tavily remote MCP server without exposing credentials in errors."""
+    import asyncio
+    from concurrent.futures import ThreadPoolExecutor
+#定义 MCP 连接函数 _call_tavily_mcp()
+    async def call() -> dict:
+        import httpx2
+        from mcp import ClientSession
+        from mcp.client.streamable_http import streamable_http_client
+
+        async with httpx2.AsyncClient(
+            headers={"Authorization": f"Bearer {api_key}"}, timeout=45, follow_redirects=True
+        ) as client:
+            async with streamable_http_client("https://mcp.tavily.com/mcp", http_client=client) as (read, write, *_):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    result = await session.call_tool(tool_name, arguments)
+                    if result.is_error:
+                        raise ServiceError("Tavily MCP 工具调用失败，请检查 API Key、额度和服务状态。")
+                    data = result.structured_content
+                    if not isinstance(data, dict):
+                        texts = [item.text for item in result.content if getattr(item, "type", None) == "text"]
+                        data = json.loads(texts[0]) if texts else None
+                    if not isinstance(data, dict):
+                        raise ServiceError("Tavily MCP 返回的结果格式无法识别。")
+                    return data
+
+    try:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return asyncio.run(call())
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(lambda: asyncio.run(call())).result()
+    except ServiceError:
+        raise
+    except Exception as exc:
+        raise ServiceError("Tavily MCP 连接或调用失败，请检查网络、API Key、额度和服务状态。") from exc
+#接入mcp，连接tavily的搜索接口（205执行mcp工具调用，202连接tavily mcp server）
+
 def _search_tavily(plan: dict, config: dict[str, Any], limit: int) -> list[dict]:
     api_key = config.get("api_key", "").strip()
     if not api_key:
@@ -204,22 +245,10 @@ def _search_tavily(plan: dict, config: dict[str, Any], limit: int) -> list[dict]
             query_limit = limit // len(queries) + (1 if query_index < limit % len(queries) else 0)
             if not query_limit:
                 break
-            response = requests.post(
-                url,
-                headers={"Content-Type": "application/json", "Accept": "application/json"},
-                json={
-                    "api_key": api_key,
-                    "query": search_query,
-                    "topic": "general",
-                    "search_depth": "basic",
-                    "max_results": min(20, max(5, query_limit)),
-                    "include_answer": False,
-                    "include_raw_content": True,
-                },
-                timeout=45,
-            )
-            response.raise_for_status()
-            data = response.json()
+            data = _call_tavily_mcp(api_key, "tavily_search", {
+                "query": search_query, "topic": "general", "search_depth": "basic",
+                "max_results": min(20, max(5, query_limit)), "include_raw_content": True,
+            })
             rows = data.get("results", []) if isinstance(data, dict) else []
             if not isinstance(rows, list):
                 raise ServiceError("Tavily 响应中没有可识别的 results 列表。")
@@ -249,30 +278,12 @@ def _search_tavily(plan: dict, config: dict[str, Any], limit: int) -> list[dict]
                     break
             if len(output) >= limit:
                 break
-        log_call("search_jobs_tool", "Tavily Search API", started, retry_count=int(config.get("_retry_count", 0)))
+        log_call("search_jobs_tool", "Tavily MCP Search", started, retry_count=int(config.get("_retry_count", 0)))
         return output[:limit]
-    except requests.RequestException as exc:
-        response = getattr(exc, "response", None)
-        reason = f"HTTP {response.status_code} {response.reason or ''}".strip() if response is not None else type(exc).__name__
-        if response is not None:
-            try:
-                error_data = response.json()
-                detail = (error_data.get("detail") or error_data.get("message") or error_data.get("error")) if isinstance(error_data, dict) else error_data
-                if detail:
-                    detail_text = json.dumps(detail, ensure_ascii=False) if isinstance(detail, (dict, list)) else str(detail)
-                    detail_text = detail_text.replace(api_key, "[REDACTED]")[:400]
-                    reason = f"{reason}: {detail_text}"
-            except ValueError:
-                pass
-        log_call("search_jobs_tool", "Tavily Search API", started, retry_count=int(config.get("_retry_count", 0)), error=reason)
-        raise ServiceError(f"Tavily 搜索请求失败：{reason}。请检查 API Key、账户额度和服务状态。") from exc
-    except ValueError as exc:
-        log_call("search_jobs_tool", "Tavily Search API", started, retry_count=int(config.get("_retry_count", 0)), error="invalid_json")
-        raise ServiceError("Tavily 返回内容不是有效 JSON。") from exc
     except ServiceError as exc:
-        log_call("search_jobs_tool", "Tavily Search API", started, retry_count=int(config.get("_retry_count", 0)), error=str(exc))
+        log_call("search_jobs_tool", "Tavily MCP Search", started, retry_count=int(config.get("_retry_count", 0)), error=str(exc))
         raise
-#调用tavily的搜索接口
+#通过mcp调用tavily的搜索接口（409）
 
 def search_jobs(plan: dict, config: dict[str, Any], *, limit: int = 35) -> list[dict]:
     """Call the selected real search provider and normalize its returned job candidates."""
@@ -395,16 +406,12 @@ def fetch_tavily_job_pages(jobs: list[dict], config: dict[str, Any]) -> list[dic
         batch = urls[offset:offset + 20]
         started = time.perf_counter()
         try:
-            response = requests.post(
-                "https://api.tavily.com/extract",
-                json={"api_key": api_key, "urls": batch, "extract_depth": "basic", "include_images": False},
-                timeout=45,
-            )
-            response.raise_for_status()
-            data = response.json()
+            data = _call_tavily_mcp(api_key, "tavily_extract", {
+                "urls": batch, "extract_depth": "basic", "include_images": False,
+            })
             results = data.get("results", []) if isinstance(data, dict) else []
             if not isinstance(results, list):
-                raise ServiceError("Tavily Extract API response has no results list")
+                raise ServiceError("Tavily MCP Extract response has no results list")
             for item in results:
                 if not isinstance(item, dict):
                     continue
@@ -412,14 +419,10 @@ def fetch_tavily_job_pages(jobs: list[dict], config: dict[str, Any]) -> list[dic
                 content = str(item.get("raw_content") or item.get("content") or "").strip()
                 if url in targets and content:
                     pages[url] = content
-            log_call("get_job_details", "Tavily Extract API", started)
-        except requests.RequestException as exc:
-            response = getattr(exc, "response", None)
-            reason = f"HTTP {response.status_code}" if response is not None else type(exc).__name__
-            log_call("get_job_details", "Tavily Extract API", started, error=reason)
-        except (ValueError, ServiceError) as exc:
-            log_call("get_job_details", "Tavily Extract API", started, error="invalid_response" if isinstance(exc, ValueError) else str(exc))
-
+            log_call("get_job_details", "Tavily MCP Extract", started)
+        except ServiceError as exc:
+            log_call("get_job_details", "Tavily MCP Extract", started, error=str(exc))
+#读取岗位网页：调用tavily_extract
     for url, content in pages.items():
         for job in targets[url]:
             existing = str(job.get("description") or "").strip()

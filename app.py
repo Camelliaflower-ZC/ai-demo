@@ -127,7 +127,7 @@ def get_search_config() -> dict:
     if configured_source in {"Firecrawl 网页搜索", "Firecrawl Web Search", "Tavily 网页搜索"}:
         configured_source = ""
     return {"type": "firecrawl" if is_firecrawl else ("tavily" if is_tavily else "custom"),
-            "api_url": "https://api.firecrawl.dev/v2/search" if is_firecrawl else ("https://api.tavily.com/search" if is_tavily else api_setting("cfg_search_url").strip()),
+            "api_url": "https://api.firecrawl.dev/v2/search" if is_firecrawl else ("https://mcp.tavily.com/mcp" if is_tavily else api_setting("cfg_search_url").strip()),
             "api_key": api_setting("cfg_firecrawl_key" if is_firecrawl else ("cfg_tavily_key" if is_tavily else "cfg_custom_search_key")).strip(),
             "method": api_setting("cfg_search_method", "POST"),
             "auth_header": api_setting("cfg_auth_header", "Authorization"),
@@ -439,10 +439,10 @@ def api_settings_page():
                 st.text_input("来源名称", key="cfg_source_name", persist_state="session", help="显示在岗位卡片的来源字段")
                 st.caption("搜索真实网页，并尝试抓取岗位详情。职位、公司、薪资等仅展示 API 或原始页面实际提供的信息。")
             elif st.session_state.get("cfg_search_type") == "Tavily":
-                st.text_input("Tavily Search API URL", value="https://api.tavily.com/search", disabled=True)
+                st.text_input("Tavily MCP 服务地址", value="https://mcp.tavily.com/mcp", disabled=True)
                 st.text_input("Tavily API Key", key="cfg_tavily_key", persist_state="session", type="password", placeholder="粘贴你在 Tavily 创建的 API Key")
                 st.text_input("来源名称", key="cfg_source_name", persist_state="session", placeholder="默认显示 Tavily 网页搜索", help="显示在岗位卡片的来源字段")
-                st.caption("搜索中文网页并读取 Tavily 返回的网页内容；未返回的公司、城市或薪资会标记为未知。")
+                st.caption("通过 Tavily MCP 搜索中文网页并读取网页内容；未返回的公司、城市或薪资会标记为未知。")
             else:
                 st.text_input("API URL", key="cfg_search_url", persist_state="session", placeholder="填写 API 文档中的搜索接口")
                 st.text_input("API Key / Token", key="cfg_custom_search_key", persist_state="session", type="password", placeholder="留空表示尚未配置")
